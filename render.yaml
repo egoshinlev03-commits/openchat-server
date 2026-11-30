@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: openchat-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Render injects PORT automatically; server uses process.env.PORT || 3000
