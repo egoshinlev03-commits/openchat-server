@@ -23,6 +23,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -96,6 +97,97 @@ const users = new Map();
 const known = new Set();      // ever-registered usernames (this process)
 const lastSeen = new Map();   // normalized username -> Unix ms of last activity / disconnect
 
+// ================= accounts (registration / login) =================
+// Persistent store: users.json next to server.js, written atomically
+// (temp file + rename so a crash can't leave a half-written file).
+const USERS_FILE = path.join(__dirname, 'users.json');
+const accounts = new Map();   // username(lowercase) -> UserRecord
+
+const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_KEYLEN = 32;
+const PBKDF2_DIGEST = 'sha256';
+
+function makeSalt() { return crypto.randomBytes(16).toString('hex'); }
+function makeToken() { return crypto.randomBytes(24).toString('hex'); }
+
+/** PBKDF2 hash; NEVER store plaintext passwords. */
+function hashPassword(password, salt) {
+  return crypto.pbkdf2Sync(String(password), salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, PBKDF2_DIGEST).toString('hex');
+}
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a == null ? '' : a), 'utf8');
+  const bb = Buffer.from(String(b == null ? '' : b), 'utf8');
+  if (ba.length !== bb.length) return false;
+  try { return crypto.timingSafeEqual(ba, bb); } catch (_) { return false; }
+}
+
+function loadAccounts() {
+  try {
+    const raw = fs.readFileSync(USERS_FILE, 'utf8');
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    const list = Array.isArray(arr) ? arr : (arr && Array.isArray(arr.users) ? arr.users : []);
+    for (const rec of list) {
+      if (!rec || !rec.username) continue;
+      const u = normUsername(rec.username);
+      if (!u) continue;
+      accounts.set(u, Object.assign({}, rec, { username: u }));
+      known.add(u);
+      if (typeof rec.lastSeenUtc === 'number' && rec.lastSeenUtc > 0) lastSeen.set(u, rec.lastSeenUtc);
+    }
+    console.log('accounts loaded: ' + accounts.size + ' from ' + USERS_FILE);
+  } catch (_) { /* no file yet / corrupted backup-less read: start empty */ }
+}
+
+/** Atomic persist: write users.json.tmp then rename over users.json. */
+function persistAccounts() {
+  try {
+    const tmp = USERS_FILE + '.tmp';
+    const data = JSON.stringify(Array.from(accounts.values()), null, 2);
+    fs.writeFileSync(tmp, data, 'utf8');
+    fs.renameSync(tmp, USERS_FILE);
+  } catch (e) { console.warn('persistAccounts failed: ' + (e && e.message)); }
+}
+
+/** A legacy @username with no account / no password yet (migration). */
+function isLegacyUsername(u) {
+  const rec = accounts.get(u);
+  if (rec) return !rec.passwordHash || !rec.salt;   // record exists but no password
+  return known.has(u);                              // ever-registered presence user, no account row
+}
+
+function publicUser(rec) {
+  return { username: rec.username, firstName: rec.firstName || '', lastName: rec.lastName || '', bio: rec.bio || '' };
+}
+
+function authSuccess(rec) {
+  return { type: 'AUTH_SUCCESS', user: publicUser(rec), authToken: rec.authToken };
+}
+
+function authError(ws, code, message) { safeSend(ws, { type: 'AUTH_ERROR', code: code, message: message }); }
+
+/** Mark a socket authorized + registered for presence; flush its offline queue. */
+function authenticateSocket(ws, rec) {
+  if (ws.username && users.get(ws.username) === ws) users.delete(ws.username);
+  const existing = users.get(rec.username); if (existing && existing !== ws) { try { existing.close(); } catch (_) {} }
+
+  rec.lastSeenUtc = Date.now();
+  users.set(rec.username, ws); ws.username = rec.username; known.add(rec.username);
+  touchUser(rec.username);
+  persistAccounts();
+
+  ws.profile = {
+    id: ws.profile && ws.profile.id ? ws.profile.id : null,
+    name: ((rec.firstName || '') + ' ' + (rec.lastName || '')).trim() || ('@' + rec.username),
+    first: rec.firstName || '', last: rec.lastName || '', desc: rec.bio || '', username: rec.username
+  };
+
+  broadcastPeers();
+  sendStatusToWatchers(rec.username);
+  flushOfflineQueue(ws);
+}
+
 function normUsername(u) {
   if (!u) return '';
   let s = String(u).trim();
@@ -103,7 +195,7 @@ function normUsername(u) {
   return s.toLowerCase();
 }
 
-function isValidUsername(u) { return /^[a-zA-Z][a-zA-Z0-9_]{4,31}$/.test(u); }
+function isValidUsername(u) { return /^[a-zA-Z][a-zA-Z0-9_]{3,23}$/.test(u); }   // 4-24, starts with a letter
 
 function safeSend(ws, obj) { try { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); } catch (_) {} }
 
@@ -114,7 +206,10 @@ function isLive(ws) { return !!ws && ws.readyState === WebSocket.OPEN; }
 function touchUser(name) {
   const u = normUsername(name);
   if (!u) return;
-  lastSeen.set(u, Date.now());
+  const now = Date.now();
+  lastSeen.set(u, now);
+  const rec = accounts.get(u);
+  if (rec) rec.lastSeenUtc = now;   // persisted on auth / logout / disconnect
 }
 
 /** Drop sockets that died without a close event (prevents ghost "online" users). */
@@ -186,6 +281,7 @@ function removeUser(ws) {
   if (name && users.get(name) === ws) {
     users.delete(name);
     touchUser(name);
+    persistAccounts();
     broadcastPeers();
     sendStatusToWatchers(name);
   }
@@ -260,6 +356,121 @@ wss.on('connection', (ws) => {
     if (!msg || typeof msg !== 'object') return;
     const type = msg.type;
 
+    // ================= account authorization =================
+    // AUTH_REGISTER { username, password, firstName, lastName, bio }
+    if (type === 'AUTH_REGISTER' || type === 'auth_register') {
+      const username = normUsername(msg.username);
+      const password = msg.password != null ? String(msg.password) : '';
+      const firstName = String(msg.firstName || '').trim();
+      const lastName = String(msg.lastName || '').trim();
+      const bio = String(msg.bio || '').trim();
+
+      if (!isValidUsername(username)) { authError(ws, 'INVALID_USERNAME', 'Некорректный @username'); return; }
+      if (password.length < 4) { authError(ws, 'WEAK_PASSWORD', 'Пароль должен быть не короче 4 символов'); return; }
+
+      const existingRec = accounts.get(username);
+      const legacy = isLegacyUsername(username);
+      // a real account (with a password) already owns this name
+      if (existingRec && existingRec.passwordHash && existingRec.salt && !legacy) {
+        authError(ws, 'USERNAME_TAKEN', 'Этот @username уже занят'); return;
+      }
+
+      const salt = makeSalt();
+      const rec = {
+        username: username,
+        firstName: firstName,
+        lastName: lastName,
+        bio: bio,
+        passwordHash: hashPassword(password, salt),
+        salt: salt,
+        createdAt: (existingRec && existingRec.createdAt) ? existingRec.createdAt : new Date().toISOString(),
+        lastSeenUtc: Date.now(),
+        authToken: makeToken()
+      };
+      accounts.set(username, rec);
+      persistAccounts();
+
+      safeSend(ws, authSuccess(rec));
+      authenticateSocket(ws, rec);
+      return;
+    }
+
+    // AUTH_LOGIN { username, password }
+    if (type === 'AUTH_LOGIN' || type === 'auth_login') {
+      const username = normUsername(msg.username);
+      const password = msg.password != null ? String(msg.password) : '';
+
+      if (!isValidUsername(username)) { authError(ws, 'INVALID_USERNAME', 'Некорректный @username'); return; }
+      if (!password) { authError(ws, 'INVALID_CREDENTIALS', 'Неверный логин или пароль'); return; }
+
+      const rec = accounts.get(username);
+
+      // ---- migration: legacy @username without a password -> allow setting one now ----
+      if (!rec || !rec.passwordHash || !rec.salt) {
+        if (isLegacyUsername(username)) {
+          const salt = makeSalt();
+          const migrated = Object.assign({}, rec || {}, {
+            username: username,
+            firstName: (rec && rec.firstName) || '',
+            lastName: (rec && rec.lastName) || '',
+            bio: (rec && rec.bio) || '',
+            passwordHash: hashPassword(password, salt),
+            salt: salt,
+            createdAt: (rec && rec.createdAt) ? rec.createdAt : new Date().toISOString(),
+            lastSeenUtc: Date.now(),
+            authToken: makeToken()
+          });
+          accounts.set(username, migrated);
+          persistAccounts();
+          safeSend(ws, authSuccess(migrated));
+          authenticateSocket(ws, migrated);
+          return;
+        }
+        authError(ws, 'INVALID_CREDENTIALS', 'Неверный логин или пароль'); return;
+      }
+
+      const ok = safeEqual(rec.passwordHash, hashPassword(password, rec.salt));
+      if (!ok) { authError(ws, 'INVALID_CREDENTIALS', 'Неверный логин или пароль'); return; }
+
+      rec.authToken = makeToken();   // rotate token on each login
+      rec.lastSeenUtc = Date.now();
+      persistAccounts();
+      safeSend(ws, authSuccess(rec));
+      authenticateSocket(ws, rec);
+      return;
+    }
+
+    // AUTH_TOKEN { username, authToken }  -> seamless reconnect without password
+    if (type === 'AUTH_TOKEN' || type === 'auth_token') {
+      const username = normUsername(msg.username);
+      const token = msg.authToken != null ? String(msg.authToken) : (msg.token != null ? String(msg.token) : '');
+
+      const rec = accounts.get(username);
+      if (!rec || !rec.authToken || !safeEqual(rec.authToken, token) || !token) {
+        authError(ws, 'INVALID_TOKEN', 'Сессия истекла, войдите снова'); return;
+      }
+
+      rec.lastSeenUtc = Date.now();
+      persistAccounts();
+      safeSend(ws, authSuccess(rec));
+      authenticateSocket(ws, rec);
+      return;
+    }
+
+    // AUTH_LOGOUT { username, authToken } -> revoke token, drop presence
+    if (type === 'AUTH_LOGOUT' || type === 'auth_logout') {
+      const username = normUsername(msg.username);
+      const token = msg.authToken != null ? String(msg.authToken) : '';
+      const rec = accounts.get(username);
+      if (rec && (!rec.authToken || safeEqual(rec.authToken, token))) {
+        rec.authToken = '';   // revoke
+        persistAccounts();
+      }
+      removeUser(ws);
+      safeSend(ws, { type: 'AUTH_LOGGED_OUT', username: username });
+      return;
+    }
+
     if (type === 'register') {
       const name = normUsername(msg.username != null ? msg.username : msg.name);
       if (!name || !isValidUsername(name)) { safeSend(ws, { type: 'error', error: 'invalid_username' }); return; }
@@ -268,6 +479,14 @@ wss.on('connection', (ws) => {
       users.set(name, ws); ws.username = name; known.add(name);
       touchUser(name);
       ws.profile = { id: msg.id || null, name: msg.name || ('@' + name), first: msg.first || '', last: msg.last || '', desc: msg.desc || '', username: name };
+      // keep the persisted account profile in sync when an edited profile re-registers
+      const acct = accounts.get(name);
+      if (acct) {
+        if (msg.first != null) acct.firstName = String(msg.first);
+        if (msg.last != null) acct.lastName = String(msg.last);
+        if (msg.desc != null) acct.bio = String(msg.desc);
+        persistAccounts();
+      }
       safeSend(ws, { type: 'registered', username: name });
       broadcastPeers();
       sendStatusToWatchers(name);
@@ -345,6 +564,7 @@ const presenceSweep = setInterval(() => {
 }, 30000);
 if (presenceSweep.unref) presenceSweep.unref();
 
+loadAccounts();
 server.listen(PORT, HOST, () => { console.log('OpenChat server on ' + HOST + ':' + PORT + ' (WS + PWA at /)'); });
 
 function shutdown() { try { wss.close(); } catch (_) {} try { server.close(); } catch (_) {} process.exit(0); }
