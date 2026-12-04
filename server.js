@@ -122,6 +122,57 @@ function safeEqual(a, b) {
   try { return crypto.timingSafeEqual(ba, bb); } catch (_) { return false; }
 }
 
+// ================= message reactions (max ONE reaction per user per message) =================
+const REACTIONS_FILE = path.join(__dirname, 'reactions.json');
+const reactionStore = new Map();   // messageId -> { emoji: [username,...], ... }
+
+function loadReactions() {
+  try {
+    const raw = fs.readFileSync(REACTIONS_FILE, 'utf8');
+    const obj = JSON.parse(raw);
+    for (const mid of Object.keys(obj || {})) reactionStore.set(mid, obj[mid] || {});
+  } catch (_) {}
+}
+function persistReactions() {
+  try {
+    const tmp = REACTIONS_FILE + '.tmp';
+    const obj = {};
+    for (const [mid, reactions] of reactionStore) obj[mid] = reactions;
+    fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmp, REACTIONS_FILE);
+  } catch (e) { console.warn('persistReactions failed: ' + (e && e.message)); }
+}
+
+function reactionUsernameKey(u) { return normUsername(u); }
+
+/** Apply max-one-per-user reaction. Returns nothing; persists. */
+function applyReaction(messageId, emoji, username, action) {
+  if (!messageId || !emoji) return;
+  const u = reactionUsernameKey(username);
+  if (!u) return;
+
+  let reactions = reactionStore.get(messageId);
+  if (!reactions) { reactions = {}; reactionStore.set(messageId, reactions); }
+
+  // MAX ONE reaction per user per message: strip my username from EVERY emoji key first
+  for (const key of Object.keys(reactions)) {
+    const list = reactions[key];
+    if (Array.isArray(list)) {
+      const filtered = list.filter((x) => reactionUsernameKey(x) !== u);
+      if (filtered.length !== list.length) reactions[key] = filtered;
+    }
+    if (!reactions[key] || reactions[key].length === 0) delete reactions[key];   // drop empty keys
+  }
+
+  if (action !== 'remove') {
+    if (!Array.isArray(reactions[emoji])) reactions[emoji] = [];
+    if (reactions[emoji].indexOf(u) < 0) reactions[emoji].push(u);
+  }
+
+  persistReactions();
+}
+loadReactions();
+
 function loadAccounts() {
   try {
     const raw = fs.readFileSync(USERS_FILE, 'utf8');
@@ -558,6 +609,10 @@ wss.on('connection', (ws) => {
       const out = Object.assign({}, msg, { type: 'MESSAGE_REACTION' });
       if (!out.username) out.username = ws.username;
       if (out.action !== 'remove') out.action = 'add';
+
+      // MAX ONE reaction per user per message, enforced server-side + persisted
+      applyReaction(msg.messageId, msg.emoji, out.username, out.action);
+      out.reactions = (reactionStore.get(msg.messageId) || {});
 
       // recipients: explicit `to` (string or list); app sends one packet per group member
       const targets = new Set();
