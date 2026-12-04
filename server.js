@@ -549,6 +549,31 @@ wss.on('connection', (ws) => {
       safeSend(target, out);
       return;
     }
+
+    // ================= MESSAGE_REACTION =================
+    // { type:'MESSAGE_REACTION', messageId, emoji, username, action:'add'|'remove', to / groupId }
+    if (type === 'MESSAGE_REACTION' || type === 'message_reaction') {
+      if (ws.username) touchUser(ws.username);
+
+      const out = Object.assign({}, msg, { type: 'MESSAGE_REACTION' });
+      if (!out.username) out.username = ws.username;
+      if (out.action !== 'remove') out.action = 'add';
+
+      // recipients: explicit `to` (string or list); app sends one packet per group member
+      const targets = new Set();
+      if (msg.to) {
+        if (Array.isArray(msg.to)) msg.to.forEach((t) => { const n = normUsername(t); if (n) targets.add(n); });
+        else { const n = normUsername(msg.to); if (n) targets.add(n); }
+      }
+      targets.delete(ws.username);
+
+      for (const u of targets) {
+        const o = Object.assign({}, out);
+        const t = users.get(u);
+        if (t) safeSend(t, o); else queueOffline(u, o);   // deliver + offline queue
+      }
+      return;
+    }
   });
 
   ws.on('close', () => removeUser(ws));
