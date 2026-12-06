@@ -571,24 +571,29 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (type === 'message' || type === 'file' || type === 'voice' || type === 'delete' ||
+    if (type === 'message' || type === 'MESSAGE' || type === 'file' || type === 'voice' || type === 'delete' ||
         type === 'FILE_MESSAGE' || type === 'file_message' || type === 'image') {
       if (ws.username) touchUser(ws.username);
+
+      // canonical lowercase kind for forwarding
+      const kind = (type === 'MESSAGE') ? 'message' : type;
 
       const to = normUsername(msg.to);
       const target = users.get(to);
 
       // Media gets normalized (FILE_MESSAGE -> file, dataBase64 -> data) and
       // carries caption / mediaType through untouched.
-      const out = normalizeMedia(Object.assign({}, msg, { type: type }));
+      // linkPreview is passed through untouched; processed ONCE; never a second packet.
+      const out = normalizeMedia(Object.assign({}, msg, { type: kind }));
       delete out.to;
       out.from = ws.username ? '@' + ws.username : null;
+      if (msg.linkPreview != null) out.linkPreview = msg.linkPreview;
       if (ws.profile) { out.fromName = ws.profile.name; out.first = ws.profile.first; out.last = ws.profile.last; out.desc = ws.profile.desc; out.fromUsername = ws.profile.username; }
 
       if (!target) {
         // Media is buffered for the recipient instead of bouncing back;
         // plain text/delete keep the legacy "recipient_offline" error.
-        if (MEDIA_TYPES[type]) {
+        if (MEDIA_TYPES[kind]) {
           queueOffline(to, out);
           safeSend(ws, { type: 'queued', to: to, queued: true });
           return;
@@ -597,6 +602,7 @@ wss.on('connection', (ws) => {
         return;
       }
 
+      // single forward of a single packet (with optional linkPreview inside)
       safeSend(target, out);
       return;
     }
