@@ -373,8 +373,10 @@ function flushOfflineQueue(ws) {
   for (const packet of q) safeSend(ws, packet);
 }
 
-/** Media packet types that may be queued for an offline recipient. */
-const MEDIA_TYPES = { file: 1, voice: 1, FILE_MESSAGE: 1, file_message: 1, image: 1 };
+/** Media packet types that may be queued for an offline recipient.
+ *  group_create is a control packet but must also survive an offline recipient,
+ *  otherwise members never learn the group exists until the first message. */
+const MEDIA_TYPES = { file: 1, voice: 1, FILE_MESSAGE: 1, file_message: 1, image: 1, group_create: 1 };
 
 /**
  * Normalize every media flavour to the canonical `file` / `voice` shape the
@@ -572,7 +574,7 @@ wss.on('connection', (ws) => {
     }
 
     if (type === 'message' || type === 'MESSAGE' || type === 'file' || type === 'voice' || type === 'delete' ||
-        type === 'FILE_MESSAGE' || type === 'file_message' || type === 'image') {
+        type === 'FILE_MESSAGE' || type === 'file_message' || type === 'image' || type === 'group_create') {
       if (ws.username) touchUser(ws.username);
 
       // canonical lowercase kind for forwarding
