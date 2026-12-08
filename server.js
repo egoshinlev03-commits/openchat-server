@@ -13,9 +13,17 @@
  *   media (file/voice/FILE_MESSAGE/image) sent to an offline user is queued
  *   server-side and flushed when that user registers again.
  *
+ * MULTI-DEVICE: one @username may be connected from several devices at once.
+ * Every login/registration gets its own auth token (old tokens stay valid), and
+ * incoming packets are fanned out to ALL live sessions of the recipient. A copy
+ * of the sender's own outgoing packet is echoed to the sender's OTHER sessions
+ * (`selfEcho: true`, `toUser`), so phone and PC share the same conversation view.
+ * Presence is online while at least one session is live; AUTH_LOGOUT revokes only
+ * the token/session of the device that logged out.
+ *
  * Media payload cap: 25 MB (maxPayload) so 20 MB attachments survive base64.
  *
- * Presence rule: a user is online ONLY while their WebSocket is open right now.
+ * Presence rule: a user is online ONLY while at least one WebSocket is open.
  * lastSeenUtc is Unix milliseconds (UTC) or null when the user was never seen.
  * The server never sends human-readable status strings; clients format them.
  */
@@ -92,10 +100,62 @@ const server = http.createServer((req, res) => {
 const MAX_PAYLOAD = 25 * 1024 * 1024;
 const wss = new WebSocket.Server({ server, maxPayload: MAX_PAYLOAD });
 
-/** normalized @username -> ws */
-const users = new Map();
+/**
+ * MULTI-DEVICE: normalized @username -> Set<ws> (every open connection).
+ * A user may be signed in on a phone and a PC at the same time; each socket is
+ * an independent session, each with its own token. Presence is online while at
+ * least one socket is live.
+ */
+const sessions = new Map();
 const known = new Set();      // ever-registered usernames (this process)
 const lastSeen = new Map();   // normalized username -> Unix ms of last activity / disconnect
+
+/** Add one socket to a user's session set. */
+function addSession(name, ws) {
+  const u = normUsername(name);
+  if (!u || !ws) return;
+  let set = sessions.get(u);
+  if (!set) { set = new Set(); sessions.set(u, set); }
+  set.add(ws);
+  ws.username = u;
+}
+/** Remove one socket; returns true when it was the user's LAST session. */
+function dropSession(name, ws) {
+  const u = normUsername(name);
+  if (!u) return false;
+  const set = sessions.get(u);
+  if (!set) return false;
+  set.delete(ws);
+  if (set.size === 0) { sessions.delete(u); return true; }
+  return false;
+}
+/** Live sockets for a username (stale ones are pruned). */
+function liveSessions(name) {
+  const u = normUsername(name);
+  if (!u) return [];
+  const set = sessions.get(u);
+  if (!set) return [];
+  const live = [];
+  for (const ws of set) { if (isLive(ws)) live.push(ws); else set.delete(ws); }
+  if (set.size === 0) sessions.delete(u);
+  return live;
+}
+function isOnline(name) { return liveSessions(name).length > 0; }
+/** Send a packet to EVERY live session of a user; returns true when delivered. */
+function sendToUser(name, obj) {
+  const live = liveSessions(name);
+  for (const ws of live) safeSend(ws, obj);
+  return live.length > 0;
+}
+/** Copy a packet to the sender's OTHER sessions (multi-device sync). */
+function echoToOwnSessions(ws, obj) {
+  const name = ws && ws.username ? ws.username : '';
+  if (!name) return;
+  for (const other of liveSessions(name)) {
+    if (other === ws) continue;
+    safeSend(other, obj);
+  }
+}
 
 // ================= accounts (registration / login) =================
 // Persistent store: users.json next to server.js, written atomically
@@ -212,19 +272,75 @@ function publicUser(rec) {
   return { username: rec.username, firstName: rec.firstName || '', lastName: rec.lastName || '', bio: rec.bio || '' };
 }
 
-function authSuccess(rec) {
-  return { type: 'AUTH_SUCCESS', user: publicUser(rec), authToken: rec.authToken };
+// ---------------- per-device tokens ----------------
+// Every login/registration creates a NEW token and keeps the old ones valid, so
+// signing in on the PC no longer kicks the phone out (and vice versa).
+const MAX_DEVICE_TOKENS = 20;
+
+function ensureTokens(rec) {
+  if (!rec) return [];
+  if (!Array.isArray(rec.tokens)) rec.tokens = [];
+  if (rec.authToken && !rec.tokens.some((t) => t && t.token === rec.authToken)) {
+    rec.tokens.push({ token: rec.authToken, createdAt: Date.now(), device: 'legacy' });
+  }
+  return rec.tokens;
+}
+
+/** Issue a fresh token for one device; older device tokens stay valid. */
+function issueToken(rec, device) {
+  const tokens = ensureTokens(rec);
+  const token = makeToken();
+  tokens.push({ token: token, createdAt: Date.now(), device: String(device || '').slice(0, 60) });
+  while (tokens.length > MAX_DEVICE_TOKENS) tokens.shift();
+  rec.authToken = token;   // legacy single-token field = newest token
+  return token;
+}
+
+function tokenValid(rec, token) {
+  if (!rec || !token) return false;
+  if (rec.authToken && safeEqual(rec.authToken, token)) return true;
+  const tokens = Array.isArray(rec.tokens) ? rec.tokens : [];
+  return tokens.some((t) => t && t.token && safeEqual(t.token, token));
+}
+
+/** Revoke a single device token; other devices keep working. */
+function revokeToken(rec, token) {
+  if (!rec || !token) return false;
+  let removed = false;
+  if (Array.isArray(rec.tokens)) {
+    const before = rec.tokens.length;
+    rec.tokens = rec.tokens.filter((t) => !(t && t.token && safeEqual(t.token, token)));
+    removed = rec.tokens.length !== before;
+  }
+  if (rec.authToken && safeEqual(rec.authToken, token)) {
+    rec.authToken = rec.tokens.length ? rec.tokens[rec.tokens.length - 1].token : '';
+    removed = true;
+  }
+  return removed;
+}
+
+function authSuccess(rec, token) {
+  return {
+    type: 'AUTH_SUCCESS',
+    user: publicUser(rec),
+    authToken: token || rec.authToken,
+    devices: Array.isArray(rec.tokens) ? rec.tokens.length : (rec.authToken ? 1 : 0)
+  };
 }
 
 function authError(ws, code, message) { safeSend(ws, { type: 'AUTH_ERROR', code: code, message: message }); }
 
-/** Mark a socket authorized + registered for presence; flush its offline queue. */
+/** Register one authorized socket as a session. Existing sessions stay alive. */
 function authenticateSocket(ws, rec) {
-  if (ws.username && users.get(ws.username) === ws) users.delete(ws.username);
-  const existing = users.get(rec.username); if (existing && existing !== ws) { try { existing.close(); } catch (_) {} }
+  // Re-auth on the same socket to a different account: detach the old session.
+  if (ws.username && ws.username !== rec.username) {
+    const last = dropSession(ws.username, ws);
+    if (last) { touchUser(ws.username); sendStatusToWatchers(ws.username); }
+  }
 
   rec.lastSeenUtc = Date.now();
-  users.set(rec.username, ws); ws.username = rec.username; known.add(rec.username);
+  addSession(rec.username, ws);
+  known.add(rec.username);
   touchUser(rec.username);
   persistAccounts();
 
@@ -266,8 +382,9 @@ function touchUser(name) {
 /** Drop sockets that died without a close event (prevents ghost "online" users). */
 function pruneUsers() {
   const removed = [];
-  for (const [name, ws] of users) {
-    if (!isLive(ws)) { users.delete(name); removed.push(name); }
+  for (const [name, set] of sessions) {
+    for (const ws of set) if (!isLive(ws)) set.delete(ws);
+    if (set.size === 0) { sessions.delete(name); removed.push(name); }
   }
   return removed;
 }
@@ -275,18 +392,17 @@ function pruneUsers() {
 /** Live usernames only (never the historical `known` set). */
 function onlineUsernames() {
   pruneUsers();
-  return Array.from(users.keys());
+  return Array.from(sessions.keys());
 }
 
 /**
  * Single source of truth for presence packets.
  * The server NEVER sends human-readable strings: only isOnline + lastSeenUtc.
+ * Online = at least one live session for the username.
  */
 function userStatus(name) {
   const u = normUsername(name);
-  const target = users.get(u);
-  const online = isLive(target);
-  if (!online && target) users.delete(u);
+  const online = isOnline(u);
 
   const seen = lastSeen.has(u) ? lastSeen.get(u) : null;
   return {
@@ -329,12 +445,14 @@ function sendStatusToWatchers(name) {
 
 function removeUser(ws) {
   const name = ws.username;
-  if (name && users.get(name) === ws) {
-    users.delete(name);
-    touchUser(name);
-    persistAccounts();
-    broadcastPeers();
-    sendStatusToWatchers(name);
+  if (name) {
+    const last = dropSession(name, ws);
+    if (last) {
+      touchUser(name);
+      persistAccounts();
+      broadcastPeers();
+      sendStatusToWatchers(name);
+    }
   }
   ws.username = null;
 }
@@ -438,12 +556,13 @@ wss.on('connection', (ws) => {
         salt: salt,
         createdAt: (existingRec && existingRec.createdAt) ? existingRec.createdAt : new Date().toISOString(),
         lastSeenUtc: Date.now(),
-        authToken: makeToken()
+        tokens: []
       };
+      const token = issueToken(rec, msg.device);
       accounts.set(username, rec);
       persistAccounts();
 
-      safeSend(ws, authSuccess(rec));
+      safeSend(ws, authSuccess(rec, token));
       authenticateSocket(ws, rec);
       return;
     }
@@ -471,11 +590,12 @@ wss.on('connection', (ws) => {
             salt: salt,
             createdAt: (rec && rec.createdAt) ? rec.createdAt : new Date().toISOString(),
             lastSeenUtc: Date.now(),
-            authToken: makeToken()
+            tokens: Array.isArray(rec && rec.tokens) ? rec.tokens : []
           });
+          const token = issueToken(migrated, msg.device);
           accounts.set(username, migrated);
           persistAccounts();
-          safeSend(ws, authSuccess(migrated));
+          safeSend(ws, authSuccess(migrated, token));
           authenticateSocket(ws, migrated);
           return;
         }
@@ -485,10 +605,11 @@ wss.on('connection', (ws) => {
       const ok = safeEqual(rec.passwordHash, hashPassword(password, rec.salt));
       if (!ok) { authError(ws, 'INVALID_CREDENTIALS', 'Неверный логин или пароль'); return; }
 
-      rec.authToken = makeToken();   // rotate token on each login
+      // Issue a NEW token for this device; other devices keep their own tokens.
+      const token = issueToken(rec, msg.device);
       rec.lastSeenUtc = Date.now();
       persistAccounts();
-      safeSend(ws, authSuccess(rec));
+      safeSend(ws, authSuccess(rec, token));
       authenticateSocket(ws, rec);
       return;
     }
@@ -499,24 +620,24 @@ wss.on('connection', (ws) => {
       const token = msg.authToken != null ? String(msg.authToken) : (msg.token != null ? String(msg.token) : '');
 
       const rec = accounts.get(username);
-      if (!rec || !rec.authToken || !safeEqual(rec.authToken, token) || !token) {
+      if (!rec || !token || !tokenValid(rec, token)) {
         authError(ws, 'INVALID_TOKEN', 'Сессия истекла, войдите снова'); return;
       }
 
       rec.lastSeenUtc = Date.now();
       persistAccounts();
-      safeSend(ws, authSuccess(rec));
+      safeSend(ws, authSuccess(rec, token));
       authenticateSocket(ws, rec);
       return;
     }
 
-    // AUTH_LOGOUT { username, authToken } -> revoke token, drop presence
+    // AUTH_LOGOUT { username, authToken } -> revoke THIS device token only
     if (type === 'AUTH_LOGOUT' || type === 'auth_logout') {
       const username = normUsername(msg.username);
       const token = msg.authToken != null ? String(msg.authToken) : '';
       const rec = accounts.get(username);
-      if (rec && (!rec.authToken || safeEqual(rec.authToken, token))) {
-        rec.authToken = '';   // revoke
+      if (rec) {
+        revokeToken(rec, token);
         persistAccounts();
       }
       removeUser(ws);
@@ -527,9 +648,11 @@ wss.on('connection', (ws) => {
     if (type === 'register') {
       const name = normUsername(msg.username != null ? msg.username : msg.name);
       if (!name || !isValidUsername(name)) { safeSend(ws, { type: 'error', error: 'invalid_username' }); return; }
-      if (ws.username && users.get(ws.username) === ws) users.delete(ws.username);
-      const existing = users.get(name); if (existing && existing !== ws) { try { existing.close(); } catch (_) {} }
-      users.set(name, ws); ws.username = name; known.add(name);
+      if (ws.username && ws.username !== name) {
+        const last = dropSession(ws.username, ws);
+        if (last) { touchUser(ws.username); sendStatusToWatchers(ws.username); }
+      }
+      addSession(name, ws);
       touchUser(name);
       ws.profile = { id: msg.id || null, name: msg.name || ('@' + name), first: msg.first || '', last: msg.last || '', desc: msg.desc || '', username: name };
       // keep the persisted account profile in sync when an edited profile re-registers
@@ -581,7 +704,6 @@ wss.on('connection', (ws) => {
       const kind = (type === 'MESSAGE') ? 'message' : type;
 
       const to = normUsername(msg.to);
-      const target = users.get(to);
 
       // Media gets normalized (FILE_MESSAGE -> file, dataBase64 -> data) and
       // carries caption / mediaType through untouched.
@@ -592,7 +714,30 @@ wss.on('connection', (ws) => {
       if (msg.linkPreview != null) out.linkPreview = msg.linkPreview;
       if (ws.profile) { out.fromName = ws.profile.name; out.first = ws.profile.first; out.last = ws.profile.last; out.desc = ws.profile.desc; out.fromUsername = ws.profile.username; }
 
-      if (!target) {
+      if (!to) {
+        safeSend(ws, { type: 'error', error: 'recipient_offline', to: to });
+        return;
+      }
+
+      // Multi-device sync: the sender's OTHER sessions receive a copy flagged as
+      // selfEcho, so the conversation looks identical on phone and PC.
+      const echo = Object.assign({}, out, { toUser: to, selfEcho: true });
+
+      let delivered = false;
+      if (to === ws.username) {
+        // Addressed to self: the echo to my other devices IS the delivery.
+        for (const other of liveSessions(to)) {
+          if (other === ws) continue;
+          safeSend(other, echo);
+          delivered = true;
+        }
+      } else {
+        echoToOwnSessions(ws, echo);
+        // Fan-out: every live device of the recipient gets its own copy.
+        delivered = sendToUser(to, Object.assign({}, out, { toUser: to }));
+      }
+
+      if (!delivered) {
         // Media is buffered for the recipient instead of bouncing back;
         // plain text/delete keep the legacy "recipient_offline" error.
         if (MEDIA_TYPES[kind]) {
@@ -603,9 +748,6 @@ wss.on('connection', (ws) => {
         safeSend(ws, { type: 'error', error: 'recipient_offline', to: to });
         return;
       }
-
-      // single forward of a single packet (with optional linkPreview inside)
-      safeSend(target, out);
       return;
     }
 
@@ -632,9 +774,12 @@ wss.on('connection', (ws) => {
 
       for (const u of targets) {
         const o = Object.assign({}, out);
-        const t = users.get(u);
-        if (t) safeSend(t, o); else queueOffline(u, o);   // deliver + offline queue
+        const sent = sendToUser(u, o);
+        if (!sent) queueOffline(u, o);   // deliver + offline queue
       }
+
+      // Multi-device sync: reflect the reaction on the sender's other devices too.
+      echoToOwnSessions(ws, Object.assign({}, out, { selfEcho: true }));
       return;
     }
   });
